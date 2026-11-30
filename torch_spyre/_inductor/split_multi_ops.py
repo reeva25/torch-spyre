@@ -29,6 +29,7 @@ from torch.fx.traceback import NodeSource, NodeSourceAction
 from torch._inductor.ops_handler import WrapperHandler
 from torch._inductor.virtualized import V
 from torch.utils._ordered_set import OrderedSet
+from torch.utils._sympy.symbol import SymT, symbol_is_type
 from .logging_utils import get_inductor_logger
 from .read_copy_elision import ReadCopyElisionRecord
 from .loop_node import move_before
@@ -489,14 +490,17 @@ def _lower_fx_node(node, gl, ops, before):
     return buf
 
 
-def _uses_loop_index(expr) -> bool:
-    """True if ``expr`` reads an index symbol _trace_inner_fn passed in.
+def _is_per_call_scalar(expr) -> bool:
+    """True if ``expr`` is one value per call: a number or size symbols only.
 
-    Such a value differs per element (a ramp, a mask), so one scalar buffer
-    cannot stand in for it.
+    Only a size symbol (``s33``) is defined in the wrapper, which evaluates
+    the expression on the host at each call. Any other symbol varies inside
+    the kernel: an index symbol of _trace_inner_fn varies per element, and a
+    spliced loop body's trip symbol (``u0``) varies per trip. One scalar
+    buffer cannot stand in for either.
     """
     free = getattr(sympy.sympify(expr), "free_symbols", ())
-    return any(s.name.startswith(("_i", "_r")) for s in free)
+    return all(symbol_is_type(s, SymT.SIZE) for s in free)
 
 
 def _make_intermediate_bufs(
@@ -596,7 +600,7 @@ def _make_intermediate_bufs(
             constant_map[(fill_value, out_dtype)] = buf_name
             continue
 
-        if op_name == "index_expr" and not _uses_loop_index(kwargs["_p0"]):
+        if op_name == "index_expr" and _is_per_call_scalar(kwargs["_p0"]):
             # A value computed from size symbols only, e.g. a declared row
             # count s33. The wrapper evaluates it on the host on every call,
             # so it is a per-run scalar, not a constant baked into the kernel.
