@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <memory>
@@ -47,6 +48,15 @@ struct CorrectionUploadCounters {
 CorrectionUploadCounters& correction_upload_counters() {
   static CorrectionUploadCounters counters;
   return counters;
+}
+
+// TEMPORARY measurement switch, remove before review:
+// TORCH_SPYRE_BATCHED_CORRECTION_CUT=0 keeps a batched loop correction whole,
+// as before this change. Read on every batched launch so one process can time
+// both paths on the same compiled kernel; the read costs both arms the same.
+bool batchedCorrectionCutEnabled() {
+  const char* value = std::getenv("TORCH_SPYRE_BATCHED_CORRECTION_CUT");
+  return value == nullptr || std::string(value) != "0";
 }
 
 }  // namespace
@@ -467,13 +477,17 @@ void JobPlanStepHostCompute::construct(LaunchContext& ctx,
   counters.launches++;
   counters.bytes_full += host_buffer->size();
   // A launch at the maximum runs every copy, so it takes the whole path
-  // below. So does a correction the stream batches with its compute launch:
-  // the cut was measured against a separate upload only, and a batched
-  // correction keeps the path it has.
+  // below. A loop correction this launch can cut leaves the stream's batch
+  // (a flex VF stream carries corrections with the compute launch, and a
+  // batched correction cannot be shortened, since flex requires its buffer to
+  // match its region) and takes the separate prefix upload instead. The other
+  // corrections of the group stay batched.
   size_t upload_bytes = host_buffer->size();
-  bool cut = symbolic && !ctx.batch_program_corrections &&
-             loopCorrectionPrefix(ctx, &upload_bytes) &&
-             upload_bytes < host_buffer->size();
+  bool cut =
+      symbolic &&
+      (!ctx.batch_program_corrections || batchedCorrectionCutEnabled()) &&
+      loopCorrectionPrefix(ctx, &upload_bytes) &&
+      upload_bytes < host_buffer->size();
   if (cut) {
     cut = uploadPrefix(stream, *host_buffer, upload_bytes);
   }
